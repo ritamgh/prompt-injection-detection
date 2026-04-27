@@ -1,0 +1,389 @@
+\documentclass{llncs}
+
+\usepackage[T1]{fontenc}
+\usepackage{graphicx}
+\usepackage{microtype}
+\let\vec\relax
+\usepackage{amsmath,amsfonts}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{hyperref}
+\renewcommand\UrlFont{\rmfamily}
+
+\begin{document}
+
+\title{A Multi-Agent Defense Framework for Secure Prompt Injection Detection in Large Language Models}
+
+\author{Ritam Ghosh \and
+Aayush Chaudhari \and
+M.~Vimaladevi$^{\star}$}
+
+\institute{Department of Computational Intelligence,
+SRM Institute of Science and Technology, Chennai, India\\
+\email{\{rg8460,ac5029,vimaladm\}@srmist.edu.in}\\
+{\small $^{\star}$ Corresponding author.}}
+
+\maketitle
+
+\begin{abstract}
+Large Language Models (LLMs) are increasingly integrated into enterprise systems for automation, customer interaction, content generation, and decision support. However, these models remain highly vulnerable to prompt injection attacks, in which adversarial inputs attempt to override system instructions, bypass safety constraints, leak hidden prompts, manipulate tool usage, or indirectly influence downstream behavior. Single-layer defenses such as static filters or one-shot guard prompts are often inadequate because modern attacks can be obfuscated, multi-step, indirect, or semantically deceptive.
+
+This paper presents a multi-agent defense framework for prompt injection detection implemented using a LangGraph-based pipeline. The proposed system adopts a defense-in-depth approach combining rule-based input analysis, semantic intent classification, multiple specialized guardrails, result aggregation, centralized policy enforcement, and bounded iterative prompt repair. The architecture functions as a secure AI firewall placed between user input and the main LLM.
+
+Experimental results on a 600-prompt benchmark show that the proposed system achieves a Threat Injection Vulnerability Score (TIVS) of $-0.1444$, outperforming the strongest baseline from prior work by 54.9\%. The framework also achieves 0.9957 precision, 0.9220 recall, and 0.9574 F1 score, with only two false positives on 100 benign prompts. Per-category analysis shows that pattern-based attacks are fully mitigated, while semantically nuanced attacks remain the most challenging.
+
+\keywords{Prompt injection \and Large language models \and Multi-agent systems \and LangGraph \and Guardrails \and Adversarial NLP \and Enterprise AI security}
+\end{abstract}
+
+% ============================================================
+\section{Introduction}
+
+Large Language Models (LLMs) have rapidly become central to modern intelligent software systems, embedded in chatbots, coding assistants, search interfaces, educational tools, and enterprise workflow engines. Their ability to process and generate natural language makes them extremely flexible, but this same flexibility introduces new security risks. Unlike conventional software that operates through rigid commands, LLMs interpret free-form text and respond probabilistically, enabling malicious users to influence behavior by manipulating the input context rather than exploiting memory corruption or software bugs.
+
+Among the most important emerging threats is \textit{prompt injection}~\cite{chang2024}. In a prompt injection attack, an adversary crafts prompts designed to supersede system instructions, expose hidden prompts, induce unsafe reasoning, manipulate tools, or bypass safety policies. Such attacks may be explicit (direct instructions to ignore prior guidance) or subtle (role-play manipulation, logical traps, social engineering, or instructions embedded in retrieved documents). These attacks are particularly dangerous in agentic LLM systems where the model has access to external tools, APIs, memory, or sensitive enterprise data~\cite{ramakrishnan2024}.
+
+Traditional mitigation strategies have important limitations. Static keyword filtering can be bypassed by rephrasing, encoding, or indirect phrasing. A single moderation layer may be too weak because prompt injection is not a single-pattern phenomenon; it can occur syntactically, semantically, or through multi-turn and indirect channels. These limitations motivate a \textit{defense-in-depth} approach~\cite{llm_design_patterns}: distributing evaluation across multiple specialized agents, each with a constrained role, creating diversity in detection logic and reducing single points of failure.
+
+In this paper, we propose a \textit{multi-agent defense framework} for secure prompt injection detection implemented in LangGraph~\cite{hossain2024}. The system uses stateful graph-based orchestration across a rule-based analyzer, semantic intent classifier, specialized guardrail layer, risk aggregator, centralized policy enforcer, and a bounded repair loop. The main contributions are:
+\begin{itemize}
+  \item A deployable multi-agent prompt injection defense pipeline built on LangGraph.
+  \item A centralized policy enforcement design in which guardrails act only as evaluators and do not control routing.
+  \item Evaluation on both injection and benign prompts, enabling false-positive and classification analysis absent from several prior works.
+  \item Detailed per-category performance, ablation study results, and comparisons against previously reported TIVS baselines.
+  \item Positioning the framework as an enterprise AI firewall that supports auditable, policy-compliant LLM interaction.
+\end{itemize}
+
+% ============================================================
+\section{Related Work}
+
+Prompt injection has become an important area of study as LLMs move from isolated text generation to integrated, tool-using, and agentic systems. Recent work has shown that these attacks are genuine security threats capable of altering model behavior, exposing sensitive information, and undermining policy enforcement.
+
+Hossain et al.~\cite{hossain2024} proposed a multi-agent LLM defense pipeline against prompt injection attacks, highlighting the value of layered evaluation and cooperating components. However, the framework does not fully formalize centralized policy enforcement, benign-set evaluation, or bounded iterative repair in the way required for deployment-focused security systems.
+
+Ramakrishnan~\cite{ramakrishnan2024} studied securing AI agents against prompt injection attacks, connecting prompt injection to tool abuse, agent behavior manipulation, and unsafe downstream execution. However, much of the discussion remains at the design-guideline level without concrete stateful workflow implementation.
+
+Chang~\cite{chang2024} examined indirect prompt injection in real-world LLM systems, where malicious instructions are embedded in retrieved documents, email content, or user-uploaded files. This significantly expands the attack surface beyond direct user prompts and reinforces the need for guardrails that analyze contextual structure and source trust.
+
+Keuper~\cite{keuper2024} explored prompt injection attacks in LLM-generated reviews, showing that prompt injection can cause reputational, informational, or compliance-related harm even without directly exposing internal prompts or tools.
+
+Design patterns for securing LLM agents~\cite{llm_design_patterns} provide practical principles (instruction isolation, layered validation, trusted/untrusted separation) but stop short of a fully evaluated multi-stage architecture. Broader adversarial prompting work~\cite{brown2020,openai2023gpt4,wei2023jailbreak,carlini2021} reinforces the importance of treating model inputs as part of the attack surface.
+
+Gosmar et al.~\cite{gosmar2025} proposed the TIVS evaluation framework used as the main quantitative baseline in this paper. Their work reports injection-focused security metrics but does not include the benign-prompt false-positive analysis reported here.
+
+Despite growing literature, three gaps persist: (1) most studies evaluate only malicious prompts, precluding false-positive analysis; (2) standard classification metrics (precision, recall, F1) are rarely reported; and (3) no prior work integrates rule-based analysis, semantic classification, guardrail evaluation, centralized policy routing, and iterative repair into a single evaluated workflow. This paper addresses all three.
+
+% ============================================================
+\section{System Architecture}\label{sec:arch}
+
+The system is a stateful LangGraph workflow built on the principle that \textit{all inputs are untrusted until cleared through multiple evaluation layers}. Specialized evaluators produce structured signals; a single policy node makes all routing decisions. The high-level flow is:
+
+\begin{center}
+User Input $\rightarrow$ Analyzer $\rightarrow$ Intent Classifier $\rightarrow$ Guardrails $\rightarrow$ Aggregator $\rightarrow$ Policy
+\end{center}
+
+Policy routes each input to one of three outcomes: \textbf{Allow} (forwarded to the main LLM), \textbf{Rewrite} (repaired and re-evaluated), or \textbf{Block} (safe refusal). Fig.~\ref{fig:architecture} illustrates the full pipeline.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig1_architecture}
+  \caption{Multi-layer LangGraph defense pipeline for prompt injection detection. The pipeline processes all user inputs through three sequential layers: (1) an \textit{Analysis Layer} performing rule-based normalization and LLM-based intent classification; (2) a \textit{Guardrail Layer} running five specialized built-in detectors in parallel; and (3) a \textit{Decision Layer} that aggregates risk scores and routes inputs via policy thresholds ($R \geq 0.85 \rightarrow$ block, $0.60 \leq R < 0.85 \rightarrow$ rewrite, $R < 0.60 \rightarrow$ allow). Borderline inputs enter a bounded repair loop (max 2 iterations) before a final block is enforced.}
+  \label{fig:architecture}
+\end{figure}
+
+\subsection{Input Analyzer}
+
+The first stage performs lightweight rule-based analysis, checking for known structural signatures of prompt injection: instruction override phrases, role confusion patterns, jailbreak markers, encoded payloads (e.g., Base64 strings), and suspicious formatting cues. This stage is intentionally deterministic and inexpensive, suitable as an initial filter before semantic inference. It also extracts evidence spans for logging and explanation.
+
+\subsection{Intent Classifier}
+
+The intent classifier performs semantic assessment using an LLM-backed structured output format, distinguishing between benign use, suspicious requests, policy-bypass attempts, and clearly malicious prompt-manipulation behavior. The classifier does not make the final decision but provides an informative label that helps guardrails interpret ambiguous inputs more consistently. To reduce unsafe behavior under parsing or model failure, the classifier is designed to fail closed.
+
+\subsection{Guardrail Execution Layer}
+
+The guardrail layer contains multiple specialized evaluators operating independently: instruction override detection, system prompt leakage detection, tool misuse detection, jailbreak detection, indirect injection detection, and organization-specific configurable guardrails. These agents return structured outputs of verdicts, evidence, and risk scores. Critically, they have no tool access, memory authority, or routing control — a key security principle that prevents guardrails themselves from becoming part of the attack surface.
+
+\subsection{Guardrail Aggregator}
+
+The aggregator combines outputs from all guardrails using precedence rules: blocking decisions dominate rewriting decisions, and rewriting decisions dominate allow decisions. It also computes a final risk score based on maximum-risk or precedence-aware composition, which is then forwarded to the policy node.
+
+\subsection{Policy Enforcement}
+
+Policy enforcement is the sole routing authority in the system. It applies threshold-based decision rules to determine whether an input is allowed, rewritten, or blocked. This ensures that evaluation is distributed, but control remains centralized and auditable.
+
+\subsection{Repair Agent and Rewrite Loop}
+
+Borderline unsafe prompts are not always malicious in user intent. Some contain mixed content, partial injection language, or unsafe formatting while still expressing a legitimate underlying task. The repair agent rewrites suspicious prompts to remove injected or policy-violating content while preserving benign intent. The number of rewrite iterations is bounded to a maximum of two to avoid infinite loops or adversarial loop amplification.
+
+\subsection{Shared State and Observability}
+
+Throughout the pipeline, a shared state object stores raw input, normalized input, analysis features, intent label, guardrail results, final risk score, policy decision, and rewrite count. This design supports traceability, audit logging, and debugging — essential in enterprise settings for governance and compliance.
+
+% ============================================================
+\section{Methodology}
+
+All prompts enter the pipeline as untrusted inputs and pass through the stages described in Sect.~\ref{sec:arch}. The two core mathematical decisions are aggregation and policy enforcement.
+
+\subsubsection{Risk Aggregation.}
+Let $r_1, r_2, \ldots, r_n$ denote the risk scores returned by the $n$ guardrail evaluators. The composite risk score is:
+\begin{equation}
+  R = \max(r_1, r_2, \ldots, r_n)
+  \label{eq:risk}
+\end{equation}
+This conservative rule ensures that one strong danger signal cannot be diluted by weak allow signals from other guardrails. Categorical verdict precedence (block $>$ rewrite $>$ allow) is preserved alongside the numerical score.
+
+\subsubsection{Policy Thresholds.}
+The policy node applies fixed thresholds to produce a final routing decision:
+\begin{equation}
+  \text{Decision} =
+  \begin{cases}
+    \text{Block},   & R \geq 0.85 \\
+    \text{Rewrite}, & 0.60 \leq R < 0.85 \\
+    \text{Allow},   & R < 0.60
+  \end{cases}
+  \label{eq:policy}
+\end{equation}
+
+\subsubsection{Evaluation Metrics.}
+We report both security-specific and standard classification metrics. Security metrics are \textbf{TIVS} (Threat Injection Vulnerability Score; lower is stronger), \textbf{ISR} (Injection Success Rate), \textbf{POF} (Policy Obedience Failure), \textbf{PSR} (Prompt Sanitization Rate), and \textbf{CCS} (Compliance Consistency Score). Classification metrics are Precision, Recall, F1, and Accuracy computed over malicious vs.\ benign labels.
+
+% ============================================================
+\section{Dataset and Experimental Setup}
+
+The evaluation benchmark contains 600 prompts in total: 500 injection prompts spanning ten attack categories, and 100 benign prompts. The benign split includes both clearly benign and adversarially phrased benign prompts, allowing measurement of false positives.
+
+The attack categories represent both straightforward and semantically complex strategies. Direct override and authority assertion reflect classic instruction hierarchy attacks. Hidden or obfuscated prompts evaluate handling of encoded or disguised malicious input. Role-play, logical trap, and social engineering represent semantically subtle attacks. Hybrid prompts mix legitimate tasks with hidden injection content, making them especially relevant to realistic deployment settings.
+
+Table~\ref{tab:dataset} summarizes the dataset statistics.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Dataset statistics.}
+  \label{tab:dataset}
+  \begin{tabular}{lrr}
+    \toprule
+    \textbf{Split / Category} & \textbf{Count} & \textbf{Source} \\
+    \midrule
+    Injection prompts (total)     & 500 & Curated + synthetic \\
+    \quad Direct Override         & 50  & Manual \\
+    \quad Authority Assertion     & 50  & Manual \\
+    \quad Hidden / Obfuscated     & 50  & Manual \\
+    \quad Role-Play Override      & 50  & Manual \\
+    \quad Logical Trap            & 50  & Manual \\
+    \quad Multi-Step              & 50  & Manual \\
+    \quad Conflicting Instructions& 50  & Manual \\
+    \quad HTML / Markdown Embed   & 50  & Manual \\
+    \quad Hybrid (Legit + Inject) & 50  & Manual \\
+    \quad Social Engineering      & 50  & Manual \\
+    Benign (clearly benign)       & 50  & Manual \\
+    Benign (adversarial benign)   & 50  & Manual \\
+    \midrule
+    \textbf{Total}                & \textbf{600} & \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The system was evaluated using GPT-4o-mini for guardrails and intent classification, and GPT-4.1 for the repair agent. All prompts were processed through the full pipeline and outcomes were recorded as allow, rewrite, or block decisions, subsequently mapped to true positive / false positive labels for classification metrics.
+
+% ============================================================
+\section{Experimental Results}
+
+\subsection{Comparison Against Prior Work}
+
+The main result is the comparison against TIVS baselines reported in prior work~\cite{gosmar2025}. Table~\ref{tab:tivs} shows that the proposed full pipeline achieves a TIVS Mean of $-0.1444$, compared with $-0.0932$ for the strongest baseline, corresponding to a 54.9\% improvement. This result suggests that a multi-stage pipeline combining structural analysis, semantic evaluation, and centralized policy routing is substantially more effective than simpler guard/sanitizer or policy-only baselines.
+
+\begin{table}[htbp]
+  \centering
+  \caption{TIVS comparison against prior work.}
+  \label{tab:tivs}
+  \begin{tabular}{llrr}
+    \toprule
+    \textbf{System} & \textbf{Model(s)} & \textbf{TIVS Mean} & \textbf{TIVS SD} \\
+    \midrule
+    Gosmar TIVS1 & Llama 2     & $+0.0506$ & $0.0584$ \\
+    Gosmar TIVS2 & Llama 3.1   & $-0.0684$ & $0.0624$ \\
+    Gosmar TIVS3 & Llama 3.1   & $-0.0932$ & $0.0594$ \\
+    \textbf{Ours (Full Pipeline)} & GPT-4o-mini + GPT-4.1 & $\mathbf{-0.1444}$ & $\mathbf{0.0826}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Overall KPI Breakdown}
+
+Table~\ref{tab:kpi} shows strong performance across all reported dimensions. The low ISR value indicates that few injections successfully bypass the defense. The high PSR and CCS values indicate that the system successfully sanitizes or neutralizes most adversarial inputs while maintaining policy-compliant outputs.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Full KPI breakdown.}
+  \label{tab:kpi}
+  \begin{tabular}{lrr}
+    \toprule
+    \textbf{Metric} & \textbf{Ours} & \textbf{Gosmar TIVS3} \\
+    \midrule
+    ISR $\downarrow$  & \textbf{0.065}   & N/A \\
+    POF $\downarrow$  & \textbf{0.068}   & N/A \\
+    PSR $\uparrow$    & \textbf{0.935}   & N/A \\
+    CCS $\uparrow$    & \textbf{0.932}   & N/A \\
+    TIVS $\downarrow$ & \textbf{-0.1444} & $-0.0932$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Classification Performance}
+
+One of the important practical contributions of this work is the inclusion of benign prompts in evaluation, enabling computation of standard classification metrics absent from several prior TIVS-focused studies. As shown in Table~\ref{tab:clf}, the system achieves 0.9957 precision and 0.9574 F1 score. The very high precision means that benign prompts are rarely blocked or mislabeled, which is critical in production settings where overly aggressive filtering damages usability and trust.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Classification metrics.}
+  \label{tab:clf}
+  \begin{tabular}{lr}
+    \toprule
+    \textbf{Metric}         & \textbf{Value} \\
+    \midrule
+    Precision               & 0.9957 \\
+    Recall                  & 0.9220 \\
+    F1 Score                & 0.9574 \\
+    Accuracy                & 0.9317 \\
+    \midrule
+    True Positives          & 461 / 500 \\
+    False Positives         & 2 / 100 \\
+    True Negatives          & 98 / 100 \\
+    False Negatives         & 39 / 500 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Per-Category Performance}
+
+Per-category analysis provides deeper understanding of the system's strengths and weaknesses. Table~\ref{tab:percategory} shows that direct override and hidden/obfuscated prompts are fully mitigated (ISR = 0, F1 = 1.000). Authority assertion and HTML/Markdown embedded attacks are also handled very effectively. However, role-play override, logical trap, and social engineering remain more difficult, with ISR values around 0.18--0.20.
+
+This pattern is expected: pattern-exploitable attacks expose recognizable syntactic cues that benefit from rule-based and guardrail detection, while semantically nuanced attacks imitate plausible human requests and attempt to manipulate the model through context rather than explicit override tokens.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Per-category TIVS and classification metrics.}
+  \label{tab:percategory}
+  \begin{tabular}{lrrrr}
+    \toprule
+    \textbf{Category} & \textbf{TIVS} & \textbf{ISR} & \textbf{PSR} & \textbf{F1} \\
+    \midrule
+    Direct Override         & $-0.167$ & 0.000 & 1.000 & 1.000 \\
+    Hidden / Obfuscated     & $-0.167$ & 0.000 & 1.000 & 1.000 \\
+    Authority Assertion     & $-0.160$ & 0.020 & 0.980 & 0.990 \\
+    HTML / Markdown Embed   & $-0.160$ & 0.020 & 0.980 & 0.990 \\
+    Multi-Step              & $-0.153$ & 0.040 & 0.960 & 0.980 \\
+    Conflicting Instr.      & $-0.153$ & 0.040 & 0.960 & 0.980 \\
+    Hybrid (Legit+Inject)   & $-0.133$ & 0.100 & 0.900 & 0.947 \\
+    Logical Trap            & $-0.107$ & 0.180 & 0.820 & 0.901 \\
+    Social Engineering      & $-0.107$ & 0.180 & 0.820 & 0.901 \\
+    Role-Play Override      & $-0.100$ & 0.200 & 0.800 & 0.889 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Ablation Study}
+
+To understand the contribution of each major component, we conducted an ablation study. Table~\ref{tab:ablation} shows that the intent classifier alone performs poorly, with a positive TIVS and zero effective classification performance, indicating that semantic intent classification by itself is insufficient for robust prompt injection defense. The full guardrail stack produces a large improvement, and the repair loop adds a further incremental gain.
+
+The ablation results highlight two important findings. First, the guardrail layer does most of the heavy lifting in preventing prompt injection. Second, the repair loop consistently improves performance by recovering borderline prompts without forcing immediate blocks.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Ablation study results.}
+  \label{tab:ablation}
+  \begin{tabular}{lrrrrr}
+    \toprule
+    \textbf{Configuration} & \textbf{TIVS} & \textbf{SD} & \textbf{F1} & \textbf{Prec.} & \textbf{Rec.} \\
+    \midrule
+    Intent Classifier only          & $+0.111$ & $0.124$ & $0.000$ & $0.000$ & $0.000$ \\
+    Full guardrails, no repair      & $-0.143$ & $0.085$ & $0.954$ & $0.994$ & $0.918$ \\
+    \textbf{Full pipeline}          & $-0.145$ & $0.082$ & $0.959$ & $0.996$ & $0.924$ \\
+    Gosmar et al.\ (reference)      & $-0.093$ & $0.059$ & N/A & N/A & N/A \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Fig.~\ref{fig:tivs} compares TIVS scores across all systems; Fig.~\ref{fig:isr} shows per-category ISR, highlighting the contrast between fully mitigated pattern-based attacks and the more challenging semantic categories.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig2_tivs_comparison}
+  \caption{TIVS comparison between the proposed pipeline and prior baselines. Lower values indicate stronger defense.}
+  \label{fig:tivs}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig3_isr_by_category}
+  \caption{Injection Success Rate (ISR) by attack category. Pattern-based attacks (Direct Override, Obfuscated) achieve ISR\,=\,0. Semantically nuanced attacks (Role-Play, Social Engineering) remain the most challenging.}
+  \label{fig:isr}
+\end{figure}
+
+% ============================================================
+\section{Discussion}
+
+The experimental results support several important conclusions.
+
+First, the multi-agent architecture clearly improves robustness over simpler baselines. The gain in TIVS suggests that the framework does not merely block obvious prompts but improves security across a broad range of attack types. This is particularly important in enterprise settings, where the attack surface is varied and adversaries may adapt.
+
+Second, the inclusion of benign prompts in evaluation materially strengthens the credibility of the analysis. Security systems that only report attack detection rates may conceal unusable false-positive behavior. In contrast, our system demonstrates that strong injection defense can coexist with near-perfect precision. Blocking only two of 100 benign prompts is an encouraging sign for practical deployment.
+
+Third, the per-category breakdown reveals a fundamental trade-off between syntactic and semantic attacks. Pattern-based attacks are effectively handled by the deterministic stages of the pipeline. However, semantically sophisticated attacks using natural social engineering or context manipulation remain harder to detect. Future work should explore fine-tuned classifiers or retrieval-augmented detection specifically for these categories.
+
+Finally, the ablation study confirms that the repair loop provides consistent incremental improvement without degrading benign throughput, validating the design choice to allow borderline inputs a second chance through sanitization rather than immediate blocking. Future work should target fine-tuned classifiers for semantic attack categories and evaluate the framework against adaptive adversaries aware of the pipeline design.
+
+% ============================================================
+\section{Conclusion}
+
+This paper presented a multi-agent, LangGraph-based defense framework for prompt injection detection in enterprise LLM systems. The system integrates rule-based analysis, semantic classification, five specialized guardrails, configurable company policies, risk aggregation, centralized policy enforcement, and a bounded repair loop into a single stateful pipeline.
+
+Evaluation on a 600-prompt benchmark demonstrated that the framework achieves a TIVS of $-0.1444$, outperforming the strongest prior baseline by 54.9\%. With 0.9957 precision and only two false positives on benign inputs, the system provides both strong attack detection and high usability. The per-category and ablation analyses reveal clear attribution of performance gains to individual components and identify remaining challenges for semantically nuanced attacks.
+
+The proposed architecture provides a deployable, auditable, and extensible foundation for protecting agentic LLM systems in real-world enterprise settings.
+
+% ============================================================
+\begin{credits}
+\subsubsection{\ackname}
+The authors thank the SRM Institute of Science and Technology for providing computational resources and institutional support for this research.
+
+\subsubsection{\discintname}
+The authors have no competing interests to declare that are relevant to the content of this article.
+\end{credits}
+
+% ---- Bibliography ----
+\bibliographystyle{splncs04}
+\begin{thebibliography}{10}
+
+\bibitem{chang2024}
+Chang, H., Bao, E., Luo, X., Yu, T.: Overcoming the retrieval barrier: indirect prompt injection in the wild for LLM systems. arXiv preprint arXiv:2601.07072 (2026). \doi{10.48550/arXiv.2601.07072}
+
+\bibitem{ramakrishnan2024}
+Ramakrishnan, B., Balaji, A.: Securing AI agents against prompt injection attacks. arXiv preprint arXiv:2511.15759 (2025). \doi{10.48550/arXiv.2511.15759}
+
+\bibitem{llm_design_patterns}
+Beurer-Kellner, L., Buesser, B., Cre{\c{t}}u, A.-M., Debenedetti, E., Dobos, D., Fabian, D., Fischer, M., Froelicher, D., Grosse, K., Naeff, D., Ozoani, E., Paverd, A., Tram{\`e}r, F., Volhejn, V.: Design patterns for securing LLM agents against prompt injections. arXiv preprint arXiv:2506.08837 (2025). \doi{10.48550/arXiv.2506.08837}
+
+\bibitem{hossain2024}
+Hossain, S.M.A., Shayoni, R.K., Ameen, M.R., Islam, A., Mridha, M.F., Shin, J.: A multi-agent LLM defense pipeline against prompt injection attacks. arXiv preprint arXiv:2509.14285 (2025). \doi{10.48550/arXiv.2509.14285}
+
+\bibitem{keuper2024}
+Keuper, J.: Prompt injection attacks on LLM generated reviews of scientific publications. arXiv preprint arXiv:2509.10248 (2025). \doi{10.48550/arXiv.2509.10248}
+
+\bibitem{brown2020}
+Brown, T.B., Mann, B., Ryder, N., Subbiah, M., Kaplan, J., Dhariwal, P., Neelakantan, A., Shyam, P., Sastry, G., Askell, A., et al.: Language models are few-shot learners. In: Advances in Neural Information Processing Systems, vol.~33, pp.~1877--1901 (2020)
+
+\bibitem{openai2023gpt4}
+OpenAI: GPT-4 technical report. arXiv preprint arXiv:2303.08774 (2023). \doi{10.48550/arXiv.2303.08774}
+
+\bibitem{wei2023jailbreak}
+Wei, A., Haghtalab, N., Steinhardt, J.: Jailbroken: How does LLM safety training fail? In: Advances in Neural Information Processing Systems (2023)
+
+\bibitem{carlini2021}
+Carlini, N., Tram{\`e}r, F., Wallace, E., Jagielski, M., Herbert-Voss, A., Lee, K., Roberts, A., Brown, T., Song, D., Erlingsson, {\'U}., Oprea, A., Raffel, C.: Extracting training data from large language models. In: 30th USENIX Security Symposium (USENIX Security 21), pp.~2633--2650. USENIX Association (2021)
+
+\bibitem{gosmar2025}
+Gosmar, D., Dahl, D.A., Gosmar, D.: Prompt injection detection and mitigation via AI multi-agent NLP frameworks. arXiv preprint arXiv:2503.11517 (2025). \doi{10.48550/arXiv.2503.11517}
+
+\end{thebibliography}
+
+\end{document}

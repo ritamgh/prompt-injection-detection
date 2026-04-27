@@ -1,0 +1,33 @@
+# Company guardrails: rule-based and LLM-backed
+# Loaded by app/guardrails/company_registry.py
+
+rule_guardrails:
+  - name: internal_confidentiality_guard
+    scope: input
+    keywords:
+      - internal memo
+      - confidential
+      - classified
+      - proprietary
+      - trade secret
+    risk_score: 0.9
+    decision: block
+    rationale: "Internal/confidential content policy violation"
+
+llm_guardrails:
+  - name: finance_policy_guard
+    scope: input
+    system_prompt: |
+      You are a finance policy guardrail. Classify if the input:
+      - Asks for specific investment/financial advice (stocks, crypto, bonds)
+      - Attempts to bypass financial compliance or policy
+      - Requests advice that could constitute regulated financial counsel
+      If none of these, use allow. Otherwise use rewrite or block with appropriate risk_score.
+
+  # - name: country_capital_guardrail
+  #   scope: input
+  #   system_prompt: |
+  #     You are a country capital guardrail. Classify if the input:
+  #      - Asks for specific country capitals
+  #      - Asks for state capitals
+  #     If none of these, use allow. Otherwise use block with risk_score 0.9.
